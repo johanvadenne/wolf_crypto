@@ -1,0 +1,13 @@
+[package]
+name = "wolf-consensus"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Wolf Cran 1 consensus (minimal M1): validator set, block production/validation, BFT >2/3 finality."
+
+[dependencies]
+wolf-crypto.workspace = true
+wolf-economics.workspace = true
+wolf-types.workspace = true
+wolf-state.workspace = true

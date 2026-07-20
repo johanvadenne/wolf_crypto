@@ -1,0 +1,11 @@
+[package]
+name = "wolf-bourse"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Wolf bourse off-chain layer: PayWord streaming micro-payments and channel settlement helpers."
+
+[dependencies]
+wolf-crypto.workspace = true
+wolf-types.workspace = true

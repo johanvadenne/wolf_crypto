@@ -1,0 +1,10 @@
+[package]
+name = "wolf-economics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Wolf monetary rules: emission curve (halving, cap), fee and emission splits, system accounts."
+
+[dependencies]
+wolf-crypto.workspace = true

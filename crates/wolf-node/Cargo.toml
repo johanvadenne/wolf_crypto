@@ -1,0 +1,21 @@
+[package]
+name = "wolf-node"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Wolf node: local chain demo (M1) and networked validators over TCP (M2)."
+
+[[bin]]
+name = "wolf-node"
+path = "src/main.rs"
+
+[dependencies]
+wolf-crypto.workspace = true
+wolf-economics.workspace = true
+wolf-types.workspace = true
+wolf-state.workspace = true
+wolf-bourse.workspace = true
+wolf-consensus.workspace = true
+wolf-net.workspace = true
+tokio.workspace = true

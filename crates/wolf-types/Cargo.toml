@@ -1,0 +1,10 @@
+[package]
+name = "wolf-types"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Canonical wire structures for Wolf Cran 1: transactions, block headers, deterministic codec."
+
+[dependencies]
+wolf-crypto.workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "wolf-crypto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Cryptographic primitives for Wolf: BLAKE3 hashing, ML-DSA-44 signatures, Bech32m addresses."
+
+[dependencies]
+blake3.workspace = true
+fips204.workspace = true
+bech32.workspace = true
+rand_core.workspace = true

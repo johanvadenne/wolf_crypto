@@ -1,0 +1,12 @@
+[package]
+name = "wolf-state"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Wolf world state: sparse Merkle tree of records and deterministic transaction execution."
+
+[dependencies]
+wolf-crypto.workspace = true
+wolf-economics.workspace = true
+wolf-types.workspace = true

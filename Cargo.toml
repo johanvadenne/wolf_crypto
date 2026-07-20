@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/wolf-crypto",
+    "crates/wolf-economics",
+    "crates/wolf-types",
+    "crates/wolf-state",
+    "crates/wolf-bourse",
+    "crates/wolf-consensus",
+    "crates/wolf-net",
+    "crates/wolf-node",
+]
+
+# The full Cran 1 workspace is nine crates (Specs §12). They are added milestone by
+# milestone: M1 (`crypto`, `types`, `state`, `consensus` minimal) starts here with the
+# two foundational crates; `state`, `consensus`, `net`, `msg`, `bourse`, `archive` and
+# `node` follow.
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.96"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Foundational crypto — pure-Rust choices that build on any hardware, matching the
+# R1.7 decision (integer/constant-time ML-DSA over float FALCON).
+blake3 = { version = "1", features = ["pure"] }
+fips204 = "0.4"
+bech32 = "0.12"
+# Same rand_core line as fips204 (0.6.x) so our deterministic seed RNG satisfies its
+# CryptoRngCore bound.
+rand_core = "0.6"
+# Async runtime for wolf-net (M2). Pure Rust.
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "io-util", "sync", "macros"] }
+
+# Internal crates
+wolf-crypto = { path = "crates/wolf-crypto" }
+wolf-economics = { path = "crates/wolf-economics" }
+wolf-types = { path = "crates/wolf-types" }
+wolf-state = { path = "crates/wolf-state" }
+wolf-bourse = { path = "crates/wolf-bourse" }
+wolf-consensus = { path = "crates/wolf-consensus" }
+wolf-net = { path = "crates/wolf-net" }
+
+[profile.release]
+lto = "thin"
