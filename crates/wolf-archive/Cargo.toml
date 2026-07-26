@@ -1,0 +1,11 @@
+[package]
+name = "wolf-archive"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Wolf archive-desserte: chunked public history, timed serving proofs, and speed-of-light geographic diversity."
+
+[dependencies]
+wolf-crypto.workspace = true
+wolf-types.workspace = true

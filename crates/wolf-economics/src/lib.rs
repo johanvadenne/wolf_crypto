@@ -148,6 +148,10 @@ pub const VESTING_EPOCHS: u64 = EPOCHS_PER_YEAR;
 /// (⚙; ~24 h, Specs §8). Counted in finalized block height.
 pub const CONTEST_WINDOW_BLOCKS: u64 = 24 * BLOCKS_PER_EPOCH;
 
+/// Blocks a social-recovery rotation waits before it can be finalized — the window during
+/// which the current key can veto it (⚙; ~3 days, Menace G4).
+pub const RECOVERY_WINDOW_BLOCKS: u64 = 3 * 24 * BLOCKS_PER_EPOCH;
+
 /// Split a validator reward into `(to_caution, to_liquid)` under caution
 /// auto-constitution (Distribution §2): below `min`, everything locks as caution to
 /// fill it; above `min`, only `lock_pct` % keeps locking and the rest becomes liquid
@@ -179,6 +183,35 @@ pub fn vested_amount(amount: u128, start_epoch: u64, now_epoch: u64, vesting_epo
         amount
     } else {
         amount * elapsed as u128 / vesting_epochs as u128
+    }
+}
+
+// -------------------- inter-chain trust: bridge exposure (A1/D6) --------------------
+
+/// Numerator of the confidence ratio: a chain may export at most this fraction of its total
+/// bonded caution across bridges (Menace A1). At 1/3, seizing an entire bridge yields less
+/// than the caution an attacker must stake — and lose — to corrupt the chain.
+pub const BRIDGE_TRUST_NUM: u128 = 1;
+/// Denominator of the confidence ratio.
+pub const BRIDGE_TRUST_DEN: u128 = 3;
+
+/// Blocks over which a chain's trust ramps from zero to full: a young chain is trusted less
+/// even when well-bonded, blunting the long-con of D6 (build a reputation, then strike).
+pub const BRIDGE_TRUST_RAMP_BLOCKS: u64 = 30 * 24 * BLOCKS_PER_EPOCH; // ~30 days
+
+/// The most WLF a chain with `total_caution` may have outstanding across bridges (A1).
+pub fn max_bridge_exposure(total_caution: u128) -> u128 {
+    total_caution * BRIDGE_TRUST_NUM / BRIDGE_TRUST_DEN
+}
+
+/// Like [`max_bridge_exposure`] but ramped by chain age: linearly from 0 at genesis to the
+/// full bound at `ramp_blocks`, then held (D6).
+pub fn max_bridge_exposure_at_age(total_caution: u128, age_blocks: u64, ramp_blocks: u64) -> u128 {
+    let full = max_bridge_exposure(total_caution);
+    if ramp_blocks == 0 || age_blocks >= ramp_blocks {
+        full
+    } else {
+        full * age_blocks as u128 / ramp_blocks as u128
     }
 }
 
@@ -283,5 +316,23 @@ mod tests {
         assert_eq!(vested_amount(1_000, 10, 60, 100), 500); // halfway
         assert_eq!(vested_amount(1_000, 10, 110, 100), 1_000); // fully vested
         assert_eq!(vested_amount(1_000, 10, 999, 100), 1_000); // past the end
+    }
+
+    #[test]
+    fn bridge_exposure_is_bounded_by_caution() {
+        assert_eq!(max_bridge_exposure(3_000), 1_000); // one third
+        assert_eq!(max_bridge_exposure(0), 0);
+        // Never exceeds a third of the stake, so a bridge seizure is dwarfed by the caution
+        // an attacker forfeits.
+        assert!(max_bridge_exposure(9_001) * BRIDGE_TRUST_DEN <= 9_001);
+    }
+
+    #[test]
+    fn bridge_trust_ramps_with_age() {
+        let full = max_bridge_exposure(3_000); // 1000
+        assert_eq!(max_bridge_exposure_at_age(3_000, 0, 100), 0);
+        assert_eq!(max_bridge_exposure_at_age(3_000, 50, 100), full / 2);
+        assert_eq!(max_bridge_exposure_at_age(3_000, 100, 100), full);
+        assert_eq!(max_bridge_exposure_at_age(3_000, 500, 100), full); // capped
     }
 }

@@ -24,6 +24,8 @@ pub mod ns {
     pub const VALIDATOR: u8 = 0x04;
     /// `bourse/<id>`
     pub const BOURSE: u8 = 0x05;
+    /// `identity/<id>`
+    pub const IDENTITY: u8 = 0x06;
 }
 
 /// A 32-byte key into the sparse Merkle state tree.
@@ -62,6 +64,11 @@ impl StateKey {
     pub fn bourse(id: &Hash) -> Self {
         Self::derive(ns::BOURSE, id.as_bytes())
     }
+
+    /// Key for an identity record (keyed by its stable id address).
+    pub fn identity(id: &Address) -> Self {
+        Self::derive(ns::IDENTITY, id.as_bytes())
+    }
 }
 
 /// An account: its balances and per-lane nonces (Specs §5, §4 two-dimensional nonce).
@@ -69,9 +76,17 @@ impl StateKey {
 pub struct Account {
     /// Spendable WLF balance (base units).
     pub balance: u128,
-    /// Declared offline-spendable credit — the "solde nomade" (R1). Default 0.
-    pub nomad_balance: u128,
-    /// `lane -> next expected sequence`.
+    /// Declared offline-spendable ceiling — the "solde nomade" (R1). A publicly-known
+    /// cap on what this account may promise via nomad notes while partitioned. Default 0.
+    pub nomad_credit: u128,
+    /// WLF already redeemed via nomad notes against the ceiling. Reset to 0 when the
+    /// ceiling is re-declared online (a fresh offline budget).
+    pub nomad_spent: u128,
+    /// Optional collateral backing the nomad credit; seized on a proven double-spend (R2)
+    /// to compensate the victim. Held outside `balance`.
+    pub nomad_bond: u128,
+    /// `lane -> next expected sequence`. Lane 0 is the online lane; lanes ≥ 1 are nomad
+    /// lanes (one per device, so two honest devices never collide — R2).
     pub nonces: BTreeMap<u32, u64>,
 }
 
@@ -91,7 +106,9 @@ impl Account {
 impl Encode for Account {
     fn encode(&self, out: &mut Vec<u8>) {
         write_u128(out, self.balance);
-        write_u128(out, self.nomad_balance);
+        write_u128(out, self.nomad_credit);
+        write_u128(out, self.nomad_spent);
+        write_u128(out, self.nomad_bond);
         write_u32(out, self.nonces.len() as u32);
         // BTreeMap iterates in ascending lane order → canonical.
         for (lane, seq) in &self.nonces {
@@ -104,7 +121,9 @@ impl Encode for Account {
 impl Decode for Account {
     fn decode(r: &mut Reader<'_>) -> Result<Self, CodecError> {
         let balance = r.read_u128()?;
-        let nomad_balance = r.read_u128()?;
+        let nomad_credit = r.read_u128()?;
+        let nomad_spent = r.read_u128()?;
+        let nomad_bond = r.read_u128()?;
         let count = r.read_u32()? as usize;
         let mut nonces = BTreeMap::new();
         let mut previous: Option<u32> = None;
@@ -119,7 +138,9 @@ impl Decode for Account {
         }
         Ok(Account {
             balance,
-            nomad_balance,
+            nomad_credit,
+            nomad_spent,
+            nomad_bond,
             nonces,
         })
     }
@@ -321,5 +342,97 @@ impl Decode for BourseStatus {
             }),
             other => Err(CodecError::UnknownTag(other)),
         }
+    }
+}
+
+/// A pending social-recovery rotation (Menace G4): the guardians have authorized rotating
+/// the controller to `new_key`, but it only takes effect after `deadline`, during which the
+/// current controller can veto it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recovery {
+    /// The address the controller will rotate to once finalized.
+    pub new_key: Address,
+    /// Finalized height at/after which the rotation may be finalized.
+    pub deadline: u64,
+}
+
+impl Encode for Recovery {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.new_key.encode(out);
+        write_u64(out, self.deadline);
+    }
+}
+
+impl Decode for Recovery {
+    fn decode(r: &mut Reader<'_>) -> Result<Self, CodecError> {
+        Ok(Recovery {
+            new_key: Address::decode(r)?,
+            deadline: r.read_u64()?,
+        })
+    }
+}
+
+/// A multi-device identity (Specs §5 `identity/<id>`, Concept §2). The `id` is a stable
+/// anchor; the controlling key rotates via social recovery. `devices` are per-device
+/// sub-keys; `guardians` co-sign recovery at the `threshold`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Identity {
+    /// The address currently authorized to control the identity (rotatable).
+    pub current_key: Address,
+    /// Per-device sub-key addresses (R1).
+    pub devices: Vec<Address>,
+    /// Social-recovery guardians.
+    pub guardians: Vec<Address>,
+    /// Guardians required to authorize a recovery.
+    pub threshold: u32,
+    /// A pending recovery in its contestation window, if any.
+    pub recovery: Option<Recovery>,
+}
+
+fn encode_addrs(out: &mut Vec<u8>, addrs: &[Address]) {
+    write_u32(out, addrs.len() as u32);
+    for a in addrs {
+        a.encode(out);
+    }
+}
+
+fn decode_addrs(r: &mut Reader<'_>) -> Result<Vec<Address>, CodecError> {
+    let n = r.read_u32()? as usize;
+    let mut v = Vec::with_capacity(n.min(1024));
+    for _ in 0..n {
+        v.push(Address::decode(r)?);
+    }
+    Ok(v)
+}
+
+impl Encode for Identity {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.current_key.encode(out);
+        encode_addrs(out, &self.devices);
+        encode_addrs(out, &self.guardians);
+        write_u32(out, self.threshold);
+        match &self.recovery {
+            Some(rec) => {
+                write_u8(out, 1);
+                rec.encode(out);
+            }
+            None => write_u8(out, 0),
+        }
+    }
+}
+
+impl Decode for Identity {
+    fn decode(r: &mut Reader<'_>) -> Result<Self, CodecError> {
+        Ok(Identity {
+            current_key: Address::decode(r)?,
+            devices: decode_addrs(r)?,
+            guardians: decode_addrs(r)?,
+            threshold: r.read_u32()?,
+            recovery: match r.read_u8()? {
+                0 => None,
+                1 => Some(Recovery::decode(r)?),
+                other => return Err(CodecError::UnknownTag(other)),
+            },
+        })
     }
 }

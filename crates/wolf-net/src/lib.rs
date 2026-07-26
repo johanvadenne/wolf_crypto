@@ -22,9 +22,10 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
-use wolf_consensus::Vote;
+use wolf_consensus::{Certificate, FraudProof, Vote};
 use wolf_crypto::Hash;
-use wolf_types::codec::{write_u64, write_u8, CodecError, Decode, Encode, Reader};
+use wolf_msg::Envelope;
+use wolf_types::codec::{write_u32, write_u64, write_u8, CodecError, Decode, Encode, Reader};
 use wolf_types::{Block, Transaction};
 
 /// Frames larger than this are rejected (a full block of Cran 1 transactions stays
@@ -42,6 +43,16 @@ pub enum NetMessage {
     BlockVote { vote: Vote },
     /// A transaction submitted for inclusion (gossiped into every mempool).
     Tx { tx: Transaction },
+    /// Catch-up request: send me finalized blocks from this height on.
+    GetBlocks { from_height: u64 },
+    /// Catch-up response: consecutive finalized blocks, each with the certificate that
+    /// proves its finality — self-contained and re-verifiable by the receiver.
+    Blocks { batch: Vec<(Block, Certificate)> },
+    /// An end-to-end sealed message, gossiped and stored by relays that cannot read it.
+    Envelope { envelope: Envelope },
+    /// A state-transition fraud proof (A7): gossiped so every node — full or light —
+    /// rejects an invalidly-finalized block, re-verifying the proof for itself.
+    FraudAlert { proof: Box<FraudProof> },
 }
 
 impl Encode for NetMessage {
@@ -64,6 +75,26 @@ impl Encode for NetMessage {
                 write_u8(out, 4);
                 tx.encode(out);
             }
+            NetMessage::GetBlocks { from_height } => {
+                write_u8(out, 5);
+                write_u64(out, *from_height);
+            }
+            NetMessage::Blocks { batch } => {
+                write_u8(out, 6);
+                write_u32(out, batch.len() as u32);
+                for (block, cert) in batch {
+                    block.encode(out);
+                    cert.encode(out);
+                }
+            }
+            NetMessage::Envelope { envelope } => {
+                write_u8(out, 7);
+                envelope.encode(out);
+            }
+            NetMessage::FraudAlert { proof } => {
+                write_u8(out, 8);
+                proof.encode(out);
+            }
         }
     }
 }
@@ -83,6 +114,25 @@ impl Decode for NetMessage {
             }),
             4 => Ok(NetMessage::Tx {
                 tx: Transaction::decode(r)?,
+            }),
+            5 => Ok(NetMessage::GetBlocks {
+                from_height: r.read_u64()?,
+            }),
+            6 => {
+                let count = r.read_u32()? as usize;
+                let mut batch = Vec::with_capacity(count.min(1024));
+                for _ in 0..count {
+                    let block = Block::decode(r)?;
+                    let cert = Certificate::decode(r)?;
+                    batch.push((block, cert));
+                }
+                Ok(NetMessage::Blocks { batch })
+            }
+            7 => Ok(NetMessage::Envelope {
+                envelope: Envelope::decode(r)?,
+            }),
+            8 => Ok(NetMessage::FraudAlert {
+                proof: Box::new(FraudProof::decode(r)?),
             }),
             t => Err(CodecError::UnknownTag(t)),
         }
@@ -285,6 +335,47 @@ mod tests {
         let msg = NetMessage::Tx { tx };
         let bytes = msg.encode_to_vec();
         assert_eq!(NetMessage::decode_all(&bytes).unwrap(), msg);
+    }
+
+    #[test]
+    fn fraud_alert_roundtrips() {
+        use wolf_consensus::{Chain, CommitmentChain, ValidatorSet};
+        use wolf_types::transaction::{Payload, UnsignedTransaction};
+
+        let vals: Vec<Keypair> = (0..3)
+            .map(|i| Keypair::from_seed(format!("net/v{i}").as_bytes()))
+            .collect();
+        let beacons: Vec<CommitmentChain> = (0..3)
+            .map(|i| CommitmentChain::from_seed(format!("net/b{i}").as_bytes(), 64))
+            .collect();
+        let set = ValidatorSet::from_validators(
+            vals.iter()
+                .zip(&beacons)
+                .map(|(k, b)| (k.public.clone(), 100, b.commitment())),
+        );
+        let alice = Keypair::from_seed(b"net/alice");
+        let chain = Chain::new_genesis(set, &[(alice.address(), 1_000)]);
+        let cid = chain.chain_id();
+        let tx = UnsignedTransaction::new(
+            cid,
+            alice.public.clone(),
+            0,
+            0,
+            Payload::Transfer {
+                to: Keypair::from_seed(b"net/bob").address(),
+                amount: 100,
+            },
+            0,
+        )
+        .sign(&alice.secret);
+        let mut forged = chain.build_block(&vals[0], &beacons[0], vec![tx]);
+        forged.header.state_root = Hash::of(b"lie");
+        let proof = chain.prove_invalid_block(&forged).expect("fraud");
+
+        let msg = NetMessage::FraudAlert {
+            proof: Box::new(proof),
+        };
+        assert_eq!(NetMessage::decode_all(&msg.encode_to_vec()).unwrap(), msg);
     }
 
     #[tokio::test]

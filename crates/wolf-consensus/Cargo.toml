@@ -11,3 +11,5 @@ wolf-crypto.workspace = true
 wolf-economics.workspace = true
 wolf-types.workspace = true
 wolf-state.workspace = true
+num-bigint.workspace = true
+num-integer.workspace = true

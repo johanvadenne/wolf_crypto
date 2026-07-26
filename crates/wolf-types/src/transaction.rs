@@ -7,7 +7,9 @@
 
 use wolf_crypto::{Address, Hash, PublicKey, SecretKey, Signature};
 
+use crate::block::BlockHeader;
 use crate::bourse::SignedBourseState;
+use crate::nomad::NomadNote;
 use crate::codec::{
     write_string, write_u128, write_u32, write_u64, write_u8, CodecError, Decode, Encode, Reader,
 };
@@ -31,6 +33,24 @@ pub mod tag {
     pub const BOURSE_CONTEST: u8 = 0x06;
     /// [`super::Payload::BourseSettle`].
     pub const BOURSE_SETTLE: u8 = 0x07;
+    /// [`super::Payload::SlashEquivocation`].
+    pub const SLASH_EQUIVOCATION: u8 = 0x08;
+    /// [`super::Payload::SetNomadCredit`].
+    pub const SET_NOMAD_CREDIT: u8 = 0x09;
+    /// [`super::Payload::RedeemNomadNote`].
+    pub const REDEEM_NOMAD_NOTE: u8 = 0x0A;
+    /// [`super::Payload::SlashNomadDoublespend`].
+    pub const SLASH_NOMAD_DOUBLESPEND: u8 = 0x0B;
+    /// [`super::Payload::RegisterIdentity`].
+    pub const REGISTER_IDENTITY: u8 = 0x0C;
+    /// [`super::Payload::AddDevice`].
+    pub const ADD_DEVICE: u8 = 0x0D;
+    /// [`super::Payload::InitiateRecovery`].
+    pub const INITIATE_RECOVERY: u8 = 0x0E;
+    /// [`super::Payload::CancelRecovery`].
+    pub const CANCEL_RECOVERY: u8 = 0x0F;
+    /// [`super::Payload::FinalizeRecovery`].
+    pub const FINALIZE_RECOVERY: u8 = 0x10;
 }
 
 /// The typed payload (`charge_utile`). This is the M1 subset of the Cran 1 types:
@@ -60,6 +80,56 @@ pub enum Payload {
     BourseContest { signed_state: SignedBourseState },
     /// Settle a closing bourse once its contestation window has elapsed.
     BourseSettle { bourse_id: Hash },
+    /// Denounce a validator's equivocation (Menace A2): two conflicting headers it signed
+    /// at the same height. Executing this seizes the culprit's caution — half to the
+    /// sender (the bounty), half burned. `culprit` is the offender's public key (needed to
+    /// verify the header signatures against its address).
+    SlashEquivocation {
+        culprit: PublicKey,
+        header_a: Box<BlockHeader>,
+        header_b: Box<BlockHeader>,
+    },
+    /// Declare this account's offline-spendable ceiling and (optionally) lock a `bond`
+    /// backing it (Concept §5). Online only; resets the spent counter for a fresh budget.
+    SetNomadCredit { credit: u128, bond: u128 },
+    /// Redeem an offline-signed nomad note on reconnection: pay `note.amount` from the
+    /// note's signer to `note.to`, consuming the note's nomad-lane sequence.
+    RedeemNomadNote { note: Box<NomadNote> },
+    /// Denounce a nomad double-spend: two conflicting notes at one `(from, lane, sequence)`.
+    /// Seizes the signer's nomad bond — half to the reporter, half burned (R2).
+    SlashNomadDoublespend {
+        note_a: Box<NomadNote>,
+        note_b: Box<NomadNote>,
+    },
+    /// Register the sender's identity with social-recovery `guardians` and a `threshold`
+    /// (Concept §2). The sender's address becomes the stable identity id.
+    RegisterIdentity { guardians: Vec<Address>, threshold: u32 },
+    /// Add a per-device sub-key to identity `id`, authorized by the current controller's
+    /// signature over [`crate::identity::add_device_bytes`] (R1).
+    AddDevice {
+        id: Address,
+        device: Address,
+        controller: PublicKey,
+        sig: Signature,
+    },
+    /// Open a social recovery of `id` toward `new_key`, authorized by a threshold of
+    /// guardians (each `(pubkey, signature)` over [`crate::identity::recovery_init_bytes`]).
+    /// Starts the contestation window (G4).
+    InitiateRecovery {
+        id: Address,
+        new_key: Address,
+        guardian_sigs: Vec<(PublicKey, Signature)>,
+    },
+    /// Veto a pending recovery of `id`; the current controller signs
+    /// [`crate::identity::recovery_cancel_bytes`] (G4 contestation).
+    CancelRecovery {
+        id: Address,
+        controller: PublicKey,
+        sig: Signature,
+    },
+    /// Finalize a pending recovery of `id` once its window has elapsed — rotates the
+    /// controller to `new_key`. Permissionless.
+    FinalizeRecovery { id: Address },
 }
 
 impl Payload {
@@ -73,8 +143,33 @@ impl Payload {
             Payload::BourseClose { .. } => tag::BOURSE_CLOSE,
             Payload::BourseContest { .. } => tag::BOURSE_CONTEST,
             Payload::BourseSettle { .. } => tag::BOURSE_SETTLE,
+            Payload::SlashEquivocation { .. } => tag::SLASH_EQUIVOCATION,
+            Payload::SetNomadCredit { .. } => tag::SET_NOMAD_CREDIT,
+            Payload::RedeemNomadNote { .. } => tag::REDEEM_NOMAD_NOTE,
+            Payload::SlashNomadDoublespend { .. } => tag::SLASH_NOMAD_DOUBLESPEND,
+            Payload::RegisterIdentity { .. } => tag::REGISTER_IDENTITY,
+            Payload::AddDevice { .. } => tag::ADD_DEVICE,
+            Payload::InitiateRecovery { .. } => tag::INITIATE_RECOVERY,
+            Payload::CancelRecovery { .. } => tag::CANCEL_RECOVERY,
+            Payload::FinalizeRecovery { .. } => tag::FINALIZE_RECOVERY,
         }
     }
+}
+
+fn write_addrs(out: &mut Vec<u8>, addrs: &[Address]) {
+    write_u32(out, addrs.len() as u32);
+    for a in addrs {
+        a.encode(out);
+    }
+}
+
+fn read_addrs(r: &mut Reader<'_>) -> Result<Vec<Address>, CodecError> {
+    let n = r.read_u32()? as usize;
+    let mut v = Vec::with_capacity(n.min(1024));
+    for _ in 0..n {
+        v.push(Address::decode(r)?);
+    }
+    Ok(v)
 }
 
 impl Encode for Payload {
@@ -106,6 +201,62 @@ impl Encode for Payload {
             Payload::BourseClose { signed_state } => signed_state.encode(out),
             Payload::BourseContest { signed_state } => signed_state.encode(out),
             Payload::BourseSettle { bourse_id } => bourse_id.encode(out),
+            Payload::SlashEquivocation {
+                culprit,
+                header_a,
+                header_b,
+            } => {
+                culprit.encode(out);
+                header_a.encode(out);
+                header_b.encode(out);
+            }
+            Payload::SetNomadCredit { credit, bond } => {
+                write_u128(out, *credit);
+                write_u128(out, *bond);
+            }
+            Payload::RedeemNomadNote { note } => note.encode(out),
+            Payload::SlashNomadDoublespend { note_a, note_b } => {
+                note_a.encode(out);
+                note_b.encode(out);
+            }
+            Payload::RegisterIdentity { guardians, threshold } => {
+                write_addrs(out, guardians);
+                write_u32(out, *threshold);
+            }
+            Payload::AddDevice {
+                id,
+                device,
+                controller,
+                sig,
+            } => {
+                id.encode(out);
+                device.encode(out);
+                controller.encode(out);
+                sig.encode(out);
+            }
+            Payload::InitiateRecovery {
+                id,
+                new_key,
+                guardian_sigs,
+            } => {
+                id.encode(out);
+                new_key.encode(out);
+                write_u32(out, guardian_sigs.len() as u32);
+                for (pk, sig) in guardian_sigs {
+                    pk.encode(out);
+                    sig.encode(out);
+                }
+            }
+            Payload::CancelRecovery {
+                id,
+                controller,
+                sig,
+            } => {
+                id.encode(out);
+                controller.encode(out);
+                sig.encode(out);
+            }
+            Payload::FinalizeRecovery { id } => id.encode(out),
         }
     }
 }
@@ -140,6 +291,54 @@ impl Decode for Payload {
             },
             tag::BOURSE_SETTLE => Payload::BourseSettle {
                 bourse_id: Hash::decode(r)?,
+            },
+            tag::SLASH_EQUIVOCATION => Payload::SlashEquivocation {
+                culprit: PublicKey::decode(r)?,
+                header_a: Box::new(BlockHeader::decode(r)?),
+                header_b: Box::new(BlockHeader::decode(r)?),
+            },
+            tag::SET_NOMAD_CREDIT => Payload::SetNomadCredit {
+                credit: r.read_u128()?,
+                bond: r.read_u128()?,
+            },
+            tag::REDEEM_NOMAD_NOTE => Payload::RedeemNomadNote {
+                note: Box::new(NomadNote::decode(r)?),
+            },
+            tag::SLASH_NOMAD_DOUBLESPEND => Payload::SlashNomadDoublespend {
+                note_a: Box::new(NomadNote::decode(r)?),
+                note_b: Box::new(NomadNote::decode(r)?),
+            },
+            tag::REGISTER_IDENTITY => Payload::RegisterIdentity {
+                guardians: read_addrs(r)?,
+                threshold: r.read_u32()?,
+            },
+            tag::ADD_DEVICE => Payload::AddDevice {
+                id: Address::decode(r)?,
+                device: Address::decode(r)?,
+                controller: PublicKey::decode(r)?,
+                sig: Signature::decode(r)?,
+            },
+            tag::INITIATE_RECOVERY => {
+                let id = Address::decode(r)?;
+                let new_key = Address::decode(r)?;
+                let n = r.read_u32()? as usize;
+                let mut guardian_sigs = Vec::with_capacity(n.min(1024));
+                for _ in 0..n {
+                    guardian_sigs.push((PublicKey::decode(r)?, Signature::decode(r)?));
+                }
+                Payload::InitiateRecovery {
+                    id,
+                    new_key,
+                    guardian_sigs,
+                }
+            }
+            tag::CANCEL_RECOVERY => Payload::CancelRecovery {
+                id: Address::decode(r)?,
+                controller: PublicKey::decode(r)?,
+                sig: Signature::decode(r)?,
+            },
+            tag::FINALIZE_RECOVERY => Payload::FinalizeRecovery {
+                id: Address::decode(r)?,
             },
             other => return Err(CodecError::UnknownTag(other)),
         })

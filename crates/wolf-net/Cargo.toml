@@ -4,10 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Wolf transport layer (M2): framed TCP peer hub carrying proposals and votes."
+description = "Wolf transport layer (M2): framed TCP peer hub carrying blocks, votes, transactions and sealed envelopes."
 
 [dependencies]
 wolf-crypto.workspace = true
 wolf-types.workspace = true
 wolf-consensus.workspace = true
+wolf-msg.workspace = true
 tokio.workspace = true

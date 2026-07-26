@@ -11,11 +11,16 @@
 mod address;
 mod error;
 mod hash;
+mod kem;
 mod keys;
 
 pub use address::{Address, ADDRESS_HRP, ADDRESS_LEN};
 pub use error::CryptoError;
 pub use hash::{merkle_root, Hash};
+pub use kem::{
+    KemKeypair, KemPublicKey, KemSecretKey, KEM_CIPHERTEXT_LEN, KEM_PUBLIC_KEY_LEN,
+    KEM_SECRET_KEY_LEN, SHARED_SECRET_LEN,
+};
 pub use keys::{
     Keypair, PublicKey, SecretKey, Signature, PUBLIC_KEY_LEN, SECRET_KEY_LEN, SIGNATURE_LEN,
 };

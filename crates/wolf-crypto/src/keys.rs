@@ -103,12 +103,13 @@ pub struct Keypair {
 
 /// A deterministic CSPRNG over the BLAKE3 XOF of a seed. Used only to derive
 /// reproducible keypairs (local demos, tests, hierarchical device keys later); real
-/// identities use [`Keypair::generate`] and the OS RNG.
-struct XofRng(blake3::OutputReader);
+/// identities use the OS RNG. The `context` string domain-separates the derivations:
+/// the same seed yields independent signing and KEM keys.
+pub(crate) struct XofRng(blake3::OutputReader);
 
 impl XofRng {
-    fn new(seed: &[u8]) -> Self {
-        let mut hasher = blake3::Hasher::new_derive_key("wolf/keypair-seed/v1");
+    pub(crate) fn new(context: &str, seed: &[u8]) -> Self {
+        let mut hasher = blake3::Hasher::new_derive_key(context);
         hasher.update(seed);
         XofRng(hasher.finalize_xof())
     }
@@ -150,7 +151,7 @@ impl Keypair {
     /// machine. **For demos and tests** — a real identity must come from
     /// [`Keypair::generate`].
     pub fn from_seed(seed: &[u8]) -> Self {
-        let mut rng = XofRng::new(seed);
+        let mut rng = XofRng::new("wolf/keypair-seed/v1", seed);
         let (pk, sk) =
             ml_dsa_44::try_keygen_with_rng(&mut rng).expect("ML-DSA-44 seeded keygen failed");
         Keypair {

@@ -4,7 +4,7 @@
 //! Run with: `cargo run -p wolf-node` (no arguments).
 
 use wolf_bourse::{settlement_state, PaywordChain, PaywordMeter};
-use wolf_consensus::{Certificate, Chain, ValidatorSet, Vote};
+use wolf_consensus::{Certificate, Chain, CommitmentChain, ValidatorSet, Vote};
 use wolf_crypto::{Address, Hash, Keypair};
 use wolf_economics as econ;
 use wolf_state::{exec, smt, BlockContext, StateKey};
@@ -70,6 +70,24 @@ fn describe(tx: &Transaction) -> String {
             signed_state.state.sequence, tx.sequence
         ),
         Payload::BourseSettle { .. } => format!("bourse_settle [nonce {}]", tx.sequence),
+        Payload::SlashEquivocation { .. } => {
+            format!("slash_equivocation [nonce {}]", tx.sequence)
+        }
+        Payload::SetNomadCredit { credit, bond } => format!(
+            "set_nomad_credit (plafond {}, caution {}) [nonce {}]",
+            wlf(*credit),
+            wlf(*bond),
+            tx.sequence
+        ),
+        Payload::RedeemNomadNote { note } => format!(
+            "redeem_nomad_note ({} -> {}) [nonce {}]",
+            wlf(note.amount),
+            short_addr(&note.to),
+            tx.sequence
+        ),
+        Payload::SlashNomadDoublespend { .. } => {
+            format!("slash_nomad_doublespend [nonce {}]", tx.sequence)
+        }
     }
 }
 
@@ -96,6 +114,7 @@ fn transfer(
 fn run_round(
     chain: &mut Chain,
     proposer: &Keypair,
+    beacon: &CommitmentChain,
     validators: &[Keypair],
     label: &str,
     candidates: Vec<Transaction>,
@@ -119,7 +138,7 @@ fn run_round(
         }
     }
 
-    let block = chain.build_block(proposer, candidates);
+    let block = chain.build_block(proposer, beacon, candidates);
     let included = block.transactions.len();
 
     let mut certificate = Certificate::new(block.id());
@@ -152,9 +171,17 @@ fn print_balances(chain: &Chain, users: &[(&str, &Keypair)]) {
 pub fn run() {
     println!("=== Wolf - demo de chaine locale (Cran 1, M1) ===");
 
-    // Three equally-weighted validators (multiplicateur fige a 1 -> poids = caution).
+    // Three equally-weighted validators (multiplicateur fige a 1 -> poids = caution),
+    // each with a beacon commitment chain sealed at genesis (A4).
     let vals: Vec<Keypair> = (0..3).map(|_| Keypair::generate()).collect();
-    let validators = ValidatorSet::from_validators(vals.iter().map(|k| (k.public.clone(), 100)));
+    let beacons: Vec<CommitmentChain> = (0..3)
+        .map(|i| CommitmentChain::from_seed(format!("local-demo/beacon/{i}").as_bytes(), 64))
+        .collect();
+    let validators = ValidatorSet::from_validators(
+        vals.iter()
+            .zip(&beacons)
+            .map(|(k, b)| (k.public.clone(), 100, b.commitment())),
+    );
     println!(
         "{} validateurs, poids total {}",
         validators.len(),
@@ -184,6 +211,7 @@ pub fn run() {
     run_round(
         &mut chain,
         &vals[0],
+        &beacons[0],
         &vals,
         "transferts",
         vec![
@@ -200,6 +228,7 @@ pub fn run() {
     run_round(
         &mut chain,
         &vals[1],
+        &beacons[1],
         &vals,
         "name_commit + transfert + tx invalide",
         vec![
@@ -223,6 +252,7 @@ pub fn run() {
     run_round(
         &mut chain,
         &vals[2],
+        &beacons[2],
         &vals,
         "name_reveal",
         vec![UnsignedTransaction::new(
@@ -258,7 +288,7 @@ pub fn run() {
         0,
     )
     .sign(&bob.secret);
-    run_round(&mut chain, &vals[0], &vals, "bourse_open bob<->carol", vec![open_tx]);
+    run_round(&mut chain, &vals[0], &beacons[0], &vals, "bourse_open bob<->carol", vec![open_tx]);
     let id = bourse_id(cid, &bob.address(), &carol.address(), &salt);
     println!(
         "     bourse {} ouverte, total verrouille {}",
@@ -297,7 +327,7 @@ pub fn run() {
         0,
     )
     .sign(&bob.secret);
-    run_round(&mut chain, &vals[1], &vals, "bourse_close cooperative", vec![close_tx]);
+    run_round(&mut chain, &vals[1], &beacons[1], &vals, "bourse_close cooperative", vec![close_tx]);
     println!(
         "     bourse reglee et effacee de l'etat : {}",
         chain.state().bourse(&id).is_none()
@@ -340,6 +370,11 @@ pub fn run() {
     println!(
         "  budget de securite (1/3 des cautions) : {}",
         wlf(chain.security_budget())
+    );
+    println!(
+        "  exposition de pont max a maturite (A1, 1/3 caution) : {} ; aujourd'hui (rampe D6 ~30j) : {}",
+        wlf(econ::max_bridge_exposure(chain.total_caution())),
+        wlf(chain.max_bridge_exposure())
     );
 
     // Light-client proof: prove alice's account against the committed state_root.

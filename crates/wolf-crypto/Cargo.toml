@@ -9,5 +9,6 @@ description = "Cryptographic primitives for Wolf: BLAKE3 hashing, ML-DSA-44 sign
 [dependencies]
 blake3.workspace = true
 fips204.workspace = true
+fips203.workspace = true
 bech32.workspace = true
 rand_core.workspace = true

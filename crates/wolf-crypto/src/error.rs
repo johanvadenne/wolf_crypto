@@ -9,6 +9,8 @@ pub enum CryptoError {
     InvalidAddress,
     /// The address had a human-readable prefix other than `wlf`.
     WrongHrp,
+    /// An ML-KEM operation failed (malformed key or ciphertext bytes).
+    KemFailed,
 }
 
 impl fmt::Display for CryptoError {
@@ -18,6 +20,7 @@ impl fmt::Display for CryptoError {
             CryptoError::WrongHrp => {
                 f.write_str("address has the wrong human-readable prefix (expected `wlf`)")
             }
+            CryptoError::KemFailed => f.write_str("ML-KEM operation failed"),
         }
     }
 }

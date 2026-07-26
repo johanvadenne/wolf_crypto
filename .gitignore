@@ -1,5 +1,8 @@
 # Rust build artifacts
 /target
+
+# Demo persistence artifacts
+/wolf-persist
 **/*.rs.bk
 Cargo.lock.orig
 

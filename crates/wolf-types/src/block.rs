@@ -7,7 +7,9 @@
 
 use wolf_crypto::{merkle_root, Address, Hash, PublicKey, Signature};
 
-use crate::codec::{write_u128, write_u32, write_u64, write_u8, CodecError, Decode, Encode, Reader};
+use crate::codec::{
+    write_bytes, write_u128, write_u32, write_u64, write_u8, CodecError, Decode, Encode, Reader,
+};
 use crate::transaction::Transaction;
 
 /// Protocol version byte for block headers.
@@ -27,6 +29,8 @@ fn encode_body(
     txs_root: &Hash,
     emission_counter: u128,
     randomness: &Hash,
+    beacon_reveal: &Hash,
+    vdf_proof: &[u8],
     proposer: &Address,
 ) {
     write_u8(out, version);
@@ -38,6 +42,8 @@ fn encode_body(
     txs_root.encode(out);
     write_u128(out, emission_counter);
     randomness.encode(out);
+    beacon_reveal.encode(out);
+    write_bytes(out, vdf_proof);
     proposer.encode(out);
 }
 
@@ -53,8 +59,15 @@ pub struct BlockHeader {
     pub txs_root: Hash,
     /// Total WLF emitted by the chain so far (emission proof, Émission §5).
     pub emission_counter: u128,
-    /// The epoch randomness (Specs §6).
+    /// The epoch randomness (Specs §6), folded from beacon reveals (Menace A4).
     pub randomness: Hash,
+    /// The proposer's commitment-chain reveal for this height. `H(beacon_reveal)` must
+    /// equal the proposer's previous reveal, chaining to its sealed commitment (A4).
+    pub beacon_reveal: Hash,
+    /// Opaque VDF proof, present only on epoch-boundary blocks (A4): the accumulated
+    /// randomness passed through a verifiable delay before it seeds the next epoch.
+    /// Empty otherwise. `wolf-consensus` encodes and verifies it.
+    pub vdf_proof: Vec<u8>,
     /// Address of the proposer (the signer of this header).
     pub proposer: Address,
     pub signature: Signature,
@@ -75,6 +88,8 @@ impl BlockHeader {
             &self.txs_root,
             self.emission_counter,
             &self.randomness,
+            &self.beacon_reveal,
+            &self.vdf_proof,
             &self.proposer,
         );
         out
@@ -94,6 +109,26 @@ impl BlockHeader {
     }
 }
 
+/// Whether `a` and `b` prove that `culprit` equivocated on `chain_id` (Menace A2): two
+/// *distinct* blocks at the *same height*, both validly signed by `culprit`. Signing two
+/// conflicting histories is the one fault that carries its own proof — a few hundred bytes
+/// anyone can verify and any chain can punish.
+pub fn proves_equivocation(
+    culprit: &PublicKey,
+    a: &BlockHeader,
+    b: &BlockHeader,
+    chain_id: Hash,
+) -> bool {
+    culprit.address() == a.proposer
+        && a.proposer == b.proposer
+        && a.chain_id == chain_id
+        && b.chain_id == chain_id
+        && a.height == b.height
+        && a.id() != b.id()
+        && a.verify_signature(culprit)
+        && b.verify_signature(culprit)
+}
+
 impl Encode for BlockHeader {
     fn encode(&self, out: &mut Vec<u8>) {
         encode_body(
@@ -107,6 +142,8 @@ impl Encode for BlockHeader {
             &self.txs_root,
             self.emission_counter,
             &self.randomness,
+            &self.beacon_reveal,
+            &self.vdf_proof,
             &self.proposer,
         );
         self.signature.encode(out);
@@ -125,6 +162,8 @@ impl Decode for BlockHeader {
             txs_root: Hash::decode(r)?,
             emission_counter: r.read_u128()?,
             randomness: Hash::decode(r)?,
+            beacon_reveal: Hash::decode(r)?,
+            vdf_proof: r.read_bytes()?,
             proposer: Address::decode(r)?,
             signature: Signature::decode(r)?,
         })
@@ -143,6 +182,8 @@ pub struct UnsignedHeader {
     pub txs_root: Hash,
     pub emission_counter: u128,
     pub randomness: Hash,
+    pub beacon_reveal: Hash,
+    pub vdf_proof: Vec<u8>,
     pub proposer: Address,
 }
 
@@ -161,6 +202,8 @@ impl UnsignedHeader {
             &self.txs_root,
             self.emission_counter,
             &self.randomness,
+            &self.beacon_reveal,
+            &self.vdf_proof,
             &self.proposer,
         );
         out
@@ -180,6 +223,8 @@ impl UnsignedHeader {
             txs_root: self.txs_root,
             emission_counter: self.emission_counter,
             randomness: self.randomness,
+            beacon_reveal: self.beacon_reveal,
+            vdf_proof: self.vdf_proof,
             proposer: self.proposer,
             signature,
         }

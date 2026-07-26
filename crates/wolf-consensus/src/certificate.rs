@@ -32,6 +32,30 @@ impl Vote {
     }
 }
 
+// Canonical encoding so certificates can travel over wolf-net (catch-up sync: a
+// block plus its certificate is a self-contained, re-verifiable proof of finality).
+impl Encode for Certificate {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.block_id.encode(out);
+        wolf_types::codec::write_u32(out, self.votes.len() as u32);
+        for vote in &self.votes {
+            vote.encode(out);
+        }
+    }
+}
+
+impl Decode for Certificate {
+    fn decode(r: &mut Reader<'_>) -> Result<Self, CodecError> {
+        let block_id = Hash::decode(r)?;
+        let count = r.read_u32()? as usize;
+        let mut votes = Vec::with_capacity(count.min(1024));
+        for _ in 0..count {
+            votes.push(Vote::decode(r)?);
+        }
+        Ok(Certificate { block_id, votes })
+    }
+}
+
 // Canonical encoding so votes can travel over wolf-net. Fixed-size fields only.
 impl Encode for Vote {
     fn encode(&self, out: &mut Vec<u8>) {
@@ -52,7 +76,7 @@ impl Decode for Vote {
 }
 
 /// A collection of votes for one block.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Certificate {
     pub block_id: Hash,
     pub votes: Vec<Vote>,

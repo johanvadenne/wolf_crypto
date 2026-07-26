@@ -7,11 +7,15 @@
 pub mod block;
 pub mod bourse;
 pub mod codec;
+pub mod identity;
+pub mod nomad;
 pub mod transaction;
 
-pub use block::{Block, BlockHeader, UnsignedHeader, HEADER_VERSION};
+pub use block::{proves_equivocation, Block, BlockHeader, UnsignedHeader, HEADER_VERSION};
 pub use bourse::{bourse_id, bourse_open_terms, BourseState, SignedBourseState};
 pub use codec::{CodecError, Decode, Encode, Reader};
+pub use identity::{add_device_bytes, recovery_cancel_bytes, recovery_init_bytes};
+pub use nomad::{proves_nomad_doublespend, NomadNote, UnsignedNomadNote};
 pub use transaction::{tag, Payload, Transaction, UnsignedTransaction, TX_VERSION};
 
 #[cfg(test)]
@@ -138,6 +142,8 @@ mod tests {
             txs_root: Hash::ZERO,
             emission_counter: 0,
             randomness: Hash::of(b"seed"),
+            beacon_reveal: Hash::of(b"reveal"),
+            vdf_proof: Vec::new(),
             proposer: kp.address(),
         };
         let header = unsigned.clone().sign(&kp.secret);

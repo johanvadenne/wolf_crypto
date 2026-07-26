@@ -9,13 +9,14 @@
 //! — provider (the proposer) / context pot / burn — per Émission §4.
 
 use core::fmt;
+use std::collections::BTreeSet;
 
 use wolf_crypto::{Address, Hash};
-use wolf_economics::{context_pot_address, FeeSplit, CONTEST_WINDOW_BLOCKS};
+use wolf_economics::{context_pot_address, FeeSplit, CONTEST_WINDOW_BLOCKS, RECOVERY_WINDOW_BLOCKS};
 use wolf_types::bourse::{bourse_id, bourse_open_terms, BourseState};
 use wolf_types::transaction::{Payload, Transaction, TX_VERSION};
 
-use crate::records::{Account, Bourse, BourseStatus, Name, NameCommit, StateKey};
+use crate::records::{Account, Bourse, BourseStatus, Identity, Name, NameCommit, Recovery, StateKey};
 use crate::State;
 
 /// The block-level context an executing transaction sees.
@@ -76,6 +77,33 @@ pub enum ExecError {
     StaleContest,
     /// Settle attempted before the contestation window elapsed.
     WindowNotElapsed,
+    /// A slash denunciation whose two headers do not prove equivocation (A2).
+    NotEquivocation,
+    /// A nomad note with a bad signature or the wrong chain id.
+    NomadNoteInvalid,
+    /// A nomad note used lane 0 (reserved for the online lane).
+    NomadLaneInvalid,
+    /// Redeeming this note would exceed the signer's declared nomad credit.
+    NomadCeilingExceeded,
+    /// A denunciation whose two notes do not prove a nomad double-spend.
+    NotDoublespend,
+    // ---- identity & social recovery (Concept §2, G4) ----
+    /// An identity already exists for this address.
+    IdentityExists,
+    /// No identity record for the given id.
+    IdentityNotFound,
+    /// Threshold is zero, or larger than the number of guardians.
+    BadThreshold,
+    /// The authorizing key is not the identity's current controller.
+    NotController,
+    /// Fewer than `threshold` distinct guardians validly authorized the recovery.
+    InsufficientGuardians,
+    /// A recovery is already pending for this identity.
+    RecoveryPending,
+    /// No recovery is pending for this identity.
+    NoRecovery,
+    /// Finalize attempted before the recovery contestation window elapsed.
+    RecoveryWindowOpen,
 }
 
 impl fmt::Display for ExecError {
@@ -108,6 +136,19 @@ impl fmt::Display for ExecError {
             ExecError::BourseNotClosing => f.write_str("bourse is not closing"),
             ExecError::StaleContest => f.write_str("contest sequence is not higher"),
             ExecError::WindowNotElapsed => f.write_str("contestation window has not elapsed"),
+            ExecError::NotEquivocation => f.write_str("headers do not prove equivocation"),
+            ExecError::NomadNoteInvalid => f.write_str("invalid nomad note (signature or chain)"),
+            ExecError::NomadLaneInvalid => f.write_str("nomad note on the reserved online lane 0"),
+            ExecError::NomadCeilingExceeded => f.write_str("exceeds the declared nomad credit"),
+            ExecError::NotDoublespend => f.write_str("notes do not prove a nomad double-spend"),
+            ExecError::IdentityExists => f.write_str("identity already exists"),
+            ExecError::IdentityNotFound => f.write_str("identity not found"),
+            ExecError::BadThreshold => f.write_str("invalid recovery threshold"),
+            ExecError::NotController => f.write_str("signer is not the identity controller"),
+            ExecError::InsufficientGuardians => f.write_str("not enough guardian approvals"),
+            ExecError::RecoveryPending => f.write_str("a recovery is already pending"),
+            ExecError::NoRecovery => f.write_str("no recovery is pending"),
+            ExecError::RecoveryWindowOpen => f.write_str("recovery contestation window not elapsed"),
         }
     }
 }
@@ -401,6 +442,230 @@ pub fn apply(state: &mut State, tx: &Transaction, ctx: &BlockContext) -> Result<
             debit_sender(state, &sender_addr, sender, tx.lane, fee)?;
             let penalized = if contested { Some(&closer) } else { None };
             settle_bourse(state, bourse_id, &bourse, &final_state, penalized)?;
+        }
+
+        Payload::SlashEquivocation {
+            culprit,
+            header_a,
+            header_b,
+        } => {
+            // The denunciation must genuinely prove equivocation on this chain (A2).
+            if !wolf_types::proves_equivocation(culprit, header_a, header_b, ctx.chain_id) {
+                return Err(ExecError::NotEquivocation);
+            }
+            // The reporter (sender) pays the fee like any transaction.
+            debit_sender(state, &sender_addr, sender, tx.lane, fee)?;
+            // Seize the culprit's whole caution: half to the reporter as a bounty, half
+            // burned (Émission §6: la punition enrichit la vigilance et raréfie la monnaie).
+            let culprit_addr = culprit.address();
+            let mut culprit_record = state.validator(&culprit_addr);
+            let seized = culprit_record.caution;
+            if seized > 0 {
+                culprit_record.caution = 0;
+                state.set_validator(&culprit_addr, &culprit_record);
+                credit(state, &sender_addr, seized / 2)?;
+                // seized - seized / 2 is destroyed (credited to no one).
+            }
+        }
+
+        Payload::SetNomadCredit { credit, bond } => {
+            // The account declares its offline ceiling and (optionally) locks a bond.
+            let mut acct = sender;
+            let bond_increase = bond.saturating_sub(acct.nomad_bond);
+            let total_out = fee.checked_add(bond_increase).ok_or(ExecError::Overflow)?;
+            if acct.balance < total_out {
+                return Err(ExecError::InsufficientBalance {
+                    needed: total_out,
+                    have: acct.balance,
+                });
+            }
+            let bond_refund = acct.nomad_bond.saturating_sub(*bond);
+            acct.balance = acct.balance - total_out + bond_refund;
+            acct.nomad_bond = *bond;
+            acct.nomad_credit = *credit;
+            acct.nomad_spent = 0; // fresh offline budget
+            acct.bump_nonce(tx.lane);
+            state.set_account(&sender_addr, &acct);
+        }
+
+        Payload::RedeemNomadNote { note } => {
+            if note.chain_id != ctx.chain_id || !note.verify() {
+                return Err(ExecError::NomadNoteInvalid);
+            }
+            if note.lane == 0 {
+                return Err(ExecError::NomadLaneInvalid);
+            }
+            let payer_addr = note.from_address();
+            let payer = state.account(&payer_addr);
+            // Deterministic first-wins: the note's sequence must be the next on its lane;
+            // a replayed or superseded note fails here (a *different* one is a double-spend).
+            let expected = payer.next_nonce(note.lane);
+            if note.sequence != expected {
+                return Err(ExecError::BadNonce {
+                    lane: note.lane,
+                    expected,
+                    got: note.sequence,
+                });
+            }
+            // The public ceiling caps total offline spend.
+            let new_spent = payer
+                .nomad_spent
+                .checked_add(note.amount)
+                .ok_or(ExecError::Overflow)?;
+            if new_spent > payer.nomad_credit {
+                return Err(ExecError::NomadCeilingExceeded);
+            }
+            if payer.balance < note.amount {
+                return Err(ExecError::InsufficientBalance {
+                    needed: note.amount,
+                    have: payer.balance,
+                });
+            }
+            // The redeemer (tx sender) pays the fee. Re-read the payer afterwards so the
+            // degenerate sender == payer case stays consistent.
+            debit_sender(state, &sender_addr, sender, tx.lane, fee)?;
+            let mut payer = state.account(&payer_addr);
+            payer.balance = payer
+                .balance
+                .checked_sub(note.amount)
+                .ok_or(ExecError::InsufficientBalance {
+                    needed: note.amount,
+                    have: payer.balance,
+                })?;
+            payer.nomad_spent = payer.nomad_spent.saturating_add(note.amount);
+            payer.bump_nonce(note.lane);
+            state.set_account(&payer_addr, &payer);
+            credit(state, &note.to, note.amount)?;
+        }
+
+        Payload::SlashNomadDoublespend { note_a, note_b } => {
+            if !wolf_types::proves_nomad_doublespend(note_a, note_b, ctx.chain_id) {
+                return Err(ExecError::NotDoublespend);
+            }
+            debit_sender(state, &sender_addr, sender, tx.lane, fee)?;
+            // Seize the signer's nomad bond: half to the reporter, half burned (R2).
+            let culprit_addr = note_a.from_address();
+            let mut culprit = state.account(&culprit_addr);
+            let seized = culprit.nomad_bond;
+            if seized > 0 {
+                culprit.nomad_bond = 0;
+                state.set_account(&culprit_addr, &culprit);
+                credit(state, &sender_addr, seized / 2)?;
+                // seized - seized / 2 is destroyed.
+            }
+        }
+
+        Payload::RegisterIdentity { guardians, threshold } => {
+            let id = sender_addr;
+            if state.identity(&id).is_some() {
+                return Err(ExecError::IdentityExists);
+            }
+            // The threshold must be reachable; 0 is allowed only with no guardians.
+            let bad = if guardians.is_empty() {
+                *threshold != 0
+            } else {
+                *threshold == 0 || *threshold as usize > guardians.len()
+            };
+            if bad {
+                return Err(ExecError::BadThreshold);
+            }
+            debit_sender(state, &sender_addr, sender, tx.lane, fee)?;
+            state.set_identity(
+                &id,
+                &Identity {
+                    current_key: id,
+                    devices: vec![id],
+                    guardians: guardians.clone(),
+                    threshold: *threshold,
+                    recovery: None,
+                },
+            );
+        }
+
+        Payload::AddDevice {
+            id,
+            device,
+            controller,
+            sig,
+        } => {
+            let mut identity = state.identity(id).ok_or(ExecError::IdentityNotFound)?;
+            if controller.address() != identity.current_key {
+                return Err(ExecError::NotController);
+            }
+            let msg = wolf_types::add_device_bytes(ctx.chain_id, id, device);
+            if !controller.verify(&msg, sig) {
+                return Err(ExecError::BadSignature);
+            }
+            debit_sender(state, &sender_addr, sender, tx.lane, fee)?;
+            if !identity.devices.contains(device) {
+                identity.devices.push(*device);
+                state.set_identity(id, &identity);
+            }
+        }
+
+        Payload::InitiateRecovery {
+            id,
+            new_key,
+            guardian_sigs,
+        } => {
+            let mut identity = state.identity(id).ok_or(ExecError::IdentityNotFound)?;
+            if identity.recovery.is_some() {
+                return Err(ExecError::RecoveryPending);
+            }
+            // Count distinct guardians whose signature over the rotation verifies.
+            let msg = wolf_types::recovery_init_bytes(ctx.chain_id, id, new_key);
+            let mut approvers: BTreeSet<Address> = BTreeSet::new();
+            for (pk, sig) in guardian_sigs.iter() {
+                let addr = pk.address();
+                if identity.guardians.contains(&addr) && pk.verify(&msg, sig) {
+                    approvers.insert(addr);
+                }
+            }
+            if (approvers.len() as u32) < identity.threshold {
+                return Err(ExecError::InsufficientGuardians);
+            }
+            debit_sender(state, &sender_addr, sender, tx.lane, fee)?;
+            identity.recovery = Some(Recovery {
+                new_key: *new_key,
+                deadline: ctx.height + RECOVERY_WINDOW_BLOCKS,
+            });
+            state.set_identity(id, &identity);
+        }
+
+        Payload::CancelRecovery {
+            id,
+            controller,
+            sig,
+        } => {
+            let mut identity = state.identity(id).ok_or(ExecError::IdentityNotFound)?;
+            if identity.recovery.is_none() {
+                return Err(ExecError::NoRecovery);
+            }
+            if controller.address() != identity.current_key {
+                return Err(ExecError::NotController);
+            }
+            let msg = wolf_types::recovery_cancel_bytes(ctx.chain_id, id);
+            if !controller.verify(&msg, sig) {
+                return Err(ExecError::BadSignature);
+            }
+            debit_sender(state, &sender_addr, sender, tx.lane, fee)?;
+            identity.recovery = None;
+            state.set_identity(id, &identity);
+        }
+
+        Payload::FinalizeRecovery { id } => {
+            let mut identity = state.identity(id).ok_or(ExecError::IdentityNotFound)?;
+            let recovery = identity.recovery.clone().ok_or(ExecError::NoRecovery)?;
+            if ctx.height < recovery.deadline {
+                return Err(ExecError::RecoveryWindowOpen);
+            }
+            debit_sender(state, &sender_addr, sender, tx.lane, fee)?;
+            identity.current_key = recovery.new_key;
+            if !identity.devices.contains(&recovery.new_key) {
+                identity.devices.push(recovery.new_key);
+            }
+            identity.recovery = None;
+            state.set_identity(id, &identity);
         }
     }
 

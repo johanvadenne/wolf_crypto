@@ -3,13 +3,15 @@
 
 use std::collections::BTreeMap;
 
-use wolf_crypto::{Address, PublicKey};
+use wolf_crypto::{Address, Hash, PublicKey};
 
-/// A single validator: its verification key and its consensus weight.
+/// A single validator: its verification key, consensus weight, and randomness-beacon
+/// commitment (the tip of its commitment chain, sealed at bond time — Menace A4).
 #[derive(Clone, Debug)]
 pub struct ValidatorInfo {
     pub pubkey: PublicKey,
     pub weight: u64,
+    pub commitment: Hash,
 }
 
 /// The set of validators that may propose and vote on blocks.
@@ -24,20 +26,26 @@ impl ValidatorSet {
         ValidatorSet::default()
     }
 
-    /// Build a set from `(pubkey, weight)` pairs.
-    pub fn from_validators(items: impl IntoIterator<Item = (PublicKey, u64)>) -> Self {
+    /// Build a set from `(pubkey, weight, beacon_commitment)` triples.
+    pub fn from_validators(items: impl IntoIterator<Item = (PublicKey, u64, Hash)>) -> Self {
         let mut set = ValidatorSet::new();
-        for (pubkey, weight) in items {
-            set.insert(pubkey, weight);
+        for (pubkey, weight, commitment) in items {
+            set.insert(pubkey, weight, commitment);
         }
         set
     }
 
     /// Add or replace a validator (keyed by its address).
-    pub fn insert(&mut self, pubkey: PublicKey, weight: u64) {
+    pub fn insert(&mut self, pubkey: PublicKey, weight: u64, commitment: Hash) {
         let address = pubkey.address();
-        self.validators
-            .insert(address, ValidatorInfo { pubkey, weight });
+        self.validators.insert(
+            address,
+            ValidatorInfo {
+                pubkey,
+                weight,
+                commitment,
+            },
+        );
     }
 
     /// Look up a validator by address.
@@ -56,10 +64,8 @@ impl ValidatorSet {
     }
 
     /// The round-robin proposer for `height` at `view`: the `((height + view) mod n)`-th
-    /// validator in address order. Deterministic on every node (BTreeMap keys are
-    /// sorted). `view` starts at 0 and increments when the current proposer stays
-    /// silent past the timeout, handing the turn to the next validator (liveness).
-    /// TODO(A4/R2): replace with the commitment-chain + VDF random draw.
+    /// validator in address order. A deterministic fallback; [`proposer_by_seed`] draws
+    /// from the beacon instead.
     pub fn proposer_at(&self, height: u64, view: u64) -> Option<&Address> {
         let n = self.validators.len();
         if n == 0 {
@@ -68,6 +74,27 @@ impl ValidatorSet {
         self.validators
             .keys()
             .nth(((height.wrapping_add(view)) % n as u64) as usize)
+    }
+
+    /// The proposer for `height`/`view` drawn from a random `seed` (the chain's beacon
+    /// randomness). Unpredictable in advance — a censor cannot know whose turn is next
+    /// (parade A5), and a targeted attacker cannot line up the schedule (A1). `view`
+    /// rotates the pick on timeout for liveness. Deterministic given the seed, so every
+    /// node agrees.
+    pub fn proposer_by_seed(&self, seed: Hash, height: u64, view: u64) -> Option<&Address> {
+        let n = self.validators.len();
+        if n == 0 {
+            return None;
+        }
+        let mut buf = Vec::with_capacity(32 + 16);
+        buf.extend_from_slice(seed.as_bytes());
+        buf.extend_from_slice(&height.to_le_bytes());
+        buf.extend_from_slice(&view.to_le_bytes());
+        let draw = Hash::of(&buf);
+        let mut idx = [0u8; 8];
+        idx.copy_from_slice(&draw.as_bytes()[..8]);
+        let pick = (u64::from_le_bytes(idx) % n as u64) as usize;
+        self.validators.keys().nth(pick)
     }
 
     /// Total consensus weight across all validators.

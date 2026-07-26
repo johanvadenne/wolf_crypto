@@ -7,7 +7,9 @@ members = [
     "crates/wolf-state",
     "crates/wolf-bourse",
     "crates/wolf-consensus",
+    "crates/wolf-msg",
     "crates/wolf-net",
+    "crates/wolf-archive",
     "crates/wolf-node",
 ]
 
@@ -27,12 +29,17 @@ license = "MIT OR Apache-2.0"
 # R1.7 decision (integer/constant-time ML-DSA over float FALCON).
 blake3 = { version = "1", features = ["pure"] }
 fips204 = "0.4"
+fips203 = "0.4"
+chacha20poly1305 = "0.11"
 bech32 = "0.12"
 # Same rand_core line as fips204 (0.6.x) so our deterministic seed RNG satisfies its
 # CryptoRngCore bound.
 rand_core = "0.6"
 # Async runtime for wolf-net (M2). Pure Rust.
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "io-util", "sync", "macros"] }
+# Big integers for the Wesolowski VDF (A4). Pure Rust.
+num-bigint = "0.4"
+num-integer = "0.1"
 
 # Internal crates
 wolf-crypto = { path = "crates/wolf-crypto" }
@@ -41,7 +48,9 @@ wolf-types = { path = "crates/wolf-types" }
 wolf-state = { path = "crates/wolf-state" }
 wolf-bourse = { path = "crates/wolf-bourse" }
 wolf-consensus = { path = "crates/wolf-consensus" }
+wolf-msg = { path = "crates/wolf-msg" }
 wolf-net = { path = "crates/wolf-net" }
+wolf-archive = { path = "crates/wolf-archive" }
 
 [profile.release]
 lto = "thin"
